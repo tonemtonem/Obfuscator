@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# Regression / correctness tests for the Obfuscator pass plugin.
+# Регрессионные тесты / тесты корректности для плагина проходов Obfuscator.
 #
-# Strategy: differential testing. Compile a program normally and through the
-# passes, run both, and compare output -- identical output means the
-# transforms preserved semantics. Then confirm the obfuscation actually
-# happened (strings encrypted, IR verifies).
+# Стратегия: дифференциальное тестирование. Компилируем программу обычным
+# образом и через проходы, запускаем обе и сравниваем вывод — одинаковый вывод
+# означает, что преобразования сохранили семантику. Затем убеждаемся, что
+# обфускация действительно произошла (строки зашифрованы, IR проходит проверку).
 #
-# Usage:
-#   tests/run.sh [path-to-MyPass.so] [llvm-tool-suffix]
-# Examples:
-#   tests/run.sh                      # uses build/MyPass.so, `clang`/`opt`
-#   tests/run.sh build/MyPass.so -21  # uses clang-21 / opt-21 (match your build!)
-set -uo pipefail
+# Использование:
+#   tests/run.sh [путь-к-MyPass.so] [суффикс-инструментов-llvm]
+# Примеры:
+#   tests/run.sh                      # использует build/MyPass.so, `clang`/`opt`
+#   tests/run.sh build/MyPass.so -21  # использует clang-21 / opt-21 (под вашу сборку!)
+set -euo pipefail
 
 SO="${1:-build/MyPass.so}"
 SUF="${2:-}"
@@ -21,53 +21,112 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-if [ ! -f "$SO" ]; then echo "plugin not found: $SO (build first, or pass its path)"; exit 2; fi
+if [ ! -f "$SO" ]; then echo "plugin not found: $SO" >&2; exit 2; fi
 
-pass=0; fail=0
-check(){ if [ "$1" = "$2" ]; then echo "  PASS: $3"; pass=$((pass+1));
-         else echo "  FAIL: $3 (got '$1' want '$2')"; fail=$((fail+1)); fi; }
+# Separate each producer from its comparison so failures propagate under set -e.
+compare_output() {
+  "$1" > "$tmp/actual"
+  diff -u "$2" "$tmp/actual"
+  echo "  PASS: $3"
+}
 
-$CLANG -O0 -emit-llvm -S "$DIR/diff_test.c" -o "$tmp/dt.ll"
-BASE="$($CLANG "$tmp/dt.ll" -o "$tmp/base" && "$tmp/base")"
-echo "baseline: $BASE"
-
-# 1. Each pass (and the full pipeline) must verify and preserve behaviour.
+"$CLANG" -O0 -emit-llvm -S "$DIR/diff_test.c" -o "$tmp/dt.ll"
+"$CLANG" "$tmp/dt.ll" -o "$tmp/base"
+"$tmp/base" > "$tmp/expected"
 for spec in "string-encrypt" "instr-subst" "bogus-cf" \
             "string-encrypt,function(instr-subst,bogus-cf)"; do
-  if ! $OPT -load-pass-plugin="$SO" -passes="$spec,verify" "$tmp/dt.ll" -S -o "$tmp/o.ll" 2>"$tmp/v.log"; then
-    echo "  FAIL: [$spec] opt/verify errored"; cat "$tmp/v.log"; fail=$((fail+1)); continue
-  fi
-  check "$($CLANG "$tmp/o.ll" -o "$tmp/o" && "$tmp/o")" "$BASE" "[$spec]"
+  "$OPT" -load-pass-plugin="$SO" -passes="$spec,verify" "$tmp/dt.ll" -S -o "$tmp/o.ll"
+  "$CLANG" "$tmp/o.ll" -o "$tmp/o"
+  compare_output "$tmp/o" "$tmp/expected" "$spec"
 done
 
-# 2. CLI knob reaches the pass (and still correct at 100%).
-$OPT -load-pass-plugin="$SO" -passes='bogus-cf,verify' -obfuscation-probability=100 \
-     "$tmp/dt.ll" -S -o "$tmp/o.ll" 2>/dev/null
-check "$($CLANG "$tmp/o.ll" -o "$tmp/o" && "$tmp/o")" "$BASE" "bogus-cf@100"
+"$OPT" -load-pass-plugin="$SO" -passes='bogus-cf,verify' -obfuscation-probability=100 \
+       "$tmp/dt.ll" -S -o "$tmp/o.ll"
+"$CLANG" "$tmp/o.ll" -o "$tmp/o"
+compare_output "$tmp/o" "$tmp/expected" "bogus-cf@100"
 
-# 3. Realistic path: clang -fpass-plugin at -O0 and -O2.
 for O in O0 O2; do
-  check "$($CLANG -$O -fpass-plugin="$SO" "$DIR/diff_test.c" -o "$tmp/fp" && "$tmp/fp")" \
-        "$BASE" "clang -$O -fpass-plugin"
+  "$CLANG" -"$O" -fpass-plugin="$SO" "$DIR/diff_test.c" -o "$tmp/fp"
+  compare_output "$tmp/fp" "$tmp/expected" "clang -$O -fpass-plugin"
 done
 
-# 4. String encryption actually removed the plaintext.
-$CLANG -O2 -fpass-plugin="$SO" "$DIR/test.c" -o "$tmp/se"
-if strings "$tmp/se" | grep -qE "hello, obfuscated|SECRET_TOKEN"; then
-  echo "  FAIL: plaintext still present in binary"; fail=$((fail+1))
+"$CLANG" -O2 "$DIR/test.c" -o "$tmp/base"
+"$tmp/base" > "$tmp/expected"
+"$CLANG" -O2 -fpass-plugin="$SO" "$DIR/test.c" -o "$tmp/se"
+compare_output "$tmp/se" "$tmp/expected" "string contents"
+strings "$tmp/se" > "$tmp/strings"
+if grep -E 'hello, obfuscated|SECRET_TOKEN' "$tmp/strings"; then
+  echo "FAIL: plaintext still present in binary" >&2
+  exit 1
 else
-  echo "  PASS: strings encrypted (no plaintext in binary)"; pass=$((pass+1))
+  status=$?
+  [ "$status" -eq 1 ] || exit "$status"
 fi
+echo "  PASS: strings encrypted"
 
-# 5. Deterministic output across runs (seeded from function name).
-$OPT -load-pass-plugin="$SO" -passes=instr-subst "$tmp/dt.ll" -S -o "$tmp/d1.ll" 2>/dev/null
-$OPT -load-pass-plugin="$SO" -passes=instr-subst "$tmp/dt.ll" -S -o "$tmp/d2.ll" 2>/dev/null
-if diff -q <(grep -v ModuleID "$tmp/d1.ll") <(grep -v ModuleID "$tmp/d2.ll") >/dev/null; then
-  echo "  PASS: deterministic output"; pass=$((pass+1))
-else
-  echo "  FAIL: non-deterministic output"; fail=$((fail+1))
-fi
+for run in 1 2; do
+  "$OPT" -load-pass-plugin="$SO" -passes=instr-subst "$tmp/dt.ll" -S -o "$tmp/d$run.ll"
+done
+diff -u "$tmp/d1.ll" "$tmp/d2.ll"
+echo "  PASS: deterministic output"
 
-echo
-echo "RESULT: $pass passed, $fail failed"
-[ "$fail" -eq 0 ]
+"$OPT" -load-pass-plugin="$SO" -passes='string-encrypt,function(bogus-cf),verify' \
+       -obfuscation-probability=100 "$DIR/pass_edges.golden.ll" -S -o "$tmp/edges.ll"
+"$CLANG" "$tmp/edges.ll" -o "$tmp/edges"
+"$tmp/edges"
+echo "  PASS: literal lifetime, PHI, invoke and application seed"
+
+"$OPT" -load-pass-plugin="$SO" -passes='string-encrypt,verify' \
+       "$DIR/big_endian.golden.ll" -S -o "$tmp/big.ll"
+grep -Fq 'xtea.dec.loop' "$tmp/big.ll"
+"$OPT" -passes='default<O3>' "$tmp/big.ll" -S -o "$tmp/folded.ll"
+grep -Eq 'ret i32 1094861636' "$tmp/folded.ll"
+echo "  PASS: big-endian string contents"
+
+# Both add and sub must take the MBA branch on every roll at 100%.
+awk 'BEGIN {
+  print "define i32 @probability(i32 %a, i32 %b) {"
+  for (i = 1; i <= 1024; i++)
+    printf "  %%op%d = %s i32 %%a, %%b\n", i, (i % 2 ? "add" : "sub")
+  print "  ret i32 %op1024\n}"
+}' > "$tmp/probability.ll"
+"$OPT" -load-pass-plugin="$SO" -passes='instr-subst,verify' -add-mba-prob=100 \
+       -add-sub-prob=0 "$tmp/probability.ll" -S -o "$tmp/mba.ll"
+count=$(grep -c 'xor i32 %a, %b' "$tmp/mba.ll")
+[ "$count" -eq 1024 ]
+echo "  PASS: MBA probability at 100%"
+
+rename_ir() {
+  "$OPT" -load-pass-plugin="$SO" -passes="$1,verify" -S "$2" -o "$3"
+}
+fixture="$DIR/rename.golden.ll"
+rename_ir rename-functions "$fixture" "$tmp/renamed.ll"
+rename_ir rename-functions,rename-functions "$fixture" "$tmp/twice.ll"
+diff -u "$tmp/renamed.ll" "$tmp/twice.ll"
+grep -Fq 'define private i32 @_f.1(' "$tmp/renamed.ll"
+grep -Fq 'define internal void @retained(' "$tmp/renamed.ll"
+grep -Fq 'define internal i32 @_f.2(' "$tmp/renamed.ll"
+"$CLANG" "$tmp/renamed.ll" -o "$tmp/renamed"
+"$tmp/renamed"
+echo "  PASS: local names, collision handling, function pointers and aliases"
+
+for assembly in 'module asm ".quad calculate"' 'define void @use_asm() { call void asm sideeffect ".quad calculate", ""() ret void }'; do
+  { echo "$assembly"; cat "$fixture"; } > "$tmp/asm.ll"
+  rename_ir rename-functions "$tmp/asm.ll" "$tmp/asm.out.ll"
+  grep -Fq 'define internal i32 @calculate(' "$tmp/asm.out.ll"
+done
+echo "  PASS: assembly references"
+
+for enabled in 0 1; do
+  OBF_RENAME_FUNCTIONS="$enabled" "$CLANG" -O0 -fpass-plugin="$SO" -S -emit-llvm \
+      "$DIR/diff_test.c" -o "$tmp/clang.ll"
+  if [ "$enabled" = 1 ]; then
+    grep -Eq '^define internal .*@_f\.[0-9]+\(' "$tmp/clang.ll"
+  else
+    grep -Eq '^define internal .*@mix\(' "$tmp/clang.ll"
+  fi
+  "$CLANG" "$tmp/clang.ll" -o "$tmp/clang.out"
+  "$tmp/clang.out" > "$tmp/checksum.$enabled"
+done
+diff -u "$tmp/checksum.0" "$tmp/checksum.1"
+echo "  PASS: optional Clang renaming"

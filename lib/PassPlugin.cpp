@@ -1,28 +1,28 @@
-// Registers this project's passes with LLVM's new pass manager. There are
-// two independent ways they are made available:
+// Регистрирует проходы этого проекта в новом менеджере проходов LLVM. Есть
+// два независимых способа сделать их доступными:
 //
-//  1. By name, for explicit pipelines:
-//         opt -load-pass-plugin=<this module> -passes=string-encrypt
-//     (registerPipelineParsingCallback). This ONLY teaches the parser the
-//     pass names; it does not place anything in any default pipeline.
+//  1. По имени, для явных конвейеров:
+//         opt -load-pass-plugin=<этот модуль> -passes=string-encrypt
+//     (registerPipelineParsingCallback). Это ТОЛЬКО сообщает парсеру имена
+//     проходов; ничего не помещается ни в один конвейер по умолчанию.
 //
-//  2. Automatically, when the plugin is loaded into a normal clang compile:
-//         clang -fpass-plugin=<this module> -O2 foo.c
-//     (registerOptimizerLastEPCallback). This is what actually makes
-//     `-fpass-plugin` *run* the obfuscation -- without an extension-point
-//     registration, `-fpass-plugin` alone is a silent no-op, because the
-//     parsing callback in (1) never inserts the passes anywhere.
+//  2. Автоматически, когда плагин загружается в обычную компиляцию clang:
+//         clang -fpass-plugin=<этот модуль> -O2 foo.c
+//     (registerOptimizerLastEPCallback). Именно это заставляет `-fpass-plugin`
+//     *запускать* обфускацию — без регистрации на точке расширения один лишь
+//     `-fpass-plugin` молча ничего не делает, потому что callback парсинга из
+//     пункта (1) нигде проходы не вставляет.
 //
-// The passes run at OptimizerLast, i.e. after the normal optimization
-// pipeline, so the optimizer cannot fold away or simplify the obfuscation
-// (e.g. constant-fold a string before it is encrypted, or straighten out
-// the bogus control flow) after it has been applied.
+// Проходы выполняются на OptimizerLast, т.е. после обычного конвейера
+// оптимизации, поэтому оптимизатор не может свернуть или упростить обфускацию
+// (например, свернуть строку как константу до её шифрования или выпрямить
+// фиктивный поток управления) после того, как она применена.
 //
-// This translation unit is the plugin's entry point: it is the only place
-// that needs to #include the pass headers, and it is what the LLVM pass
-// loader actually looks for (the `llvmGetPassPluginInfo` symbol below).
-// Without a .cpp like this one, a module built only from the pass headers
-// compiles into an opaque shared object that LLVM has no way to hook into.
+// Эта единица трансляции — точка входа плагина: это единственное место,
+// которому нужно #include заголовки проходов, и именно её ищет загрузчик
+// проходов LLVM (символ `llvmGetPassPluginInfo` ниже). Без такого .cpp модуль,
+// собранный только из заголовков проходов, компилируется в непрозрачный
+// разделяемый объект, к которому LLVM не может подключиться.
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Passes/PassPlugin.h"
 #include "llvm/Passes/OptimizationLevel.h"
@@ -31,7 +31,9 @@
 
 #include "Passes/BogusControlFlow.h"
 #include "Passes/InstructionSubstitution.h"
+#include "Passes/RenameFunctions.h"
 #include "Passes/StringConstEncryption.h"
+#include <cstdlib>
 
 using namespace llvm;
 
@@ -50,6 +52,10 @@ bool parseFunctionPassName(StringRef Name, FunctionPassManager &FPM) {
 }
 
 bool parseModulePassName(StringRef Name, ModulePassManager &MPM) {
+    if (Name == "rename-functions") {
+        MPM.addPass(obfuscator::RenameFunctionsPass());
+        return true;
+    }
     if (Name == "string-encrypt") {
         MPM.addPass(obfuscator::StringConstEncryption());
         return true;
@@ -57,17 +63,20 @@ bool parseModulePassName(StringRef Name, ModulePassManager &MPM) {
     return false;
 }
 
-// Appends the full obfuscation pipeline to a module pass manager. Order:
-// string encryption first (a module pass, operating on globals), then the
-// per-function passes wrapped in adaptors.
+// Добавляет полный конвейер обфускации к модульному менеджеру проходов.
+// Порядок: сначала шифрование строк (модульный проход, работающий с
+// глобалями), затем пофункциональные проходы, обёрнутые в адаптеры.
 void addObfuscationPipeline(ModulePassManager &MPM) {
     MPM.addPass(obfuscator::StringConstEncryption());
     MPM.addPass(createModuleToFunctionPassAdaptor(obfuscator::InstructionSubstitution()));
     MPM.addPass(createModuleToFunctionPassAdaptor(obfuscator::BogusControlFlowPass()));
+    const char *Rename = std::getenv("OBF_RENAME_FUNCTIONS");
+    if (Rename && StringRef(Rename) == "1")
+        MPM.addPass(obfuscator::RenameFunctionsPass());
 }
 
 void registerCallbacks(PassBuilder &PB) {
-    // (1) Make the passes available by name for explicit `-passes=` strings.
+    // (1) Делаем проходы доступными по имени для явных строк `-passes=`.
     PB.registerPipelineParsingCallback(
         [](StringRef Name, FunctionPassManager &FPM, ArrayRef<PassBuilder::PipelineElement>) {
             return parseFunctionPassName(Name, FPM);
@@ -77,13 +86,14 @@ void registerCallbacks(PassBuilder &PB) {
             return parseModulePassName(Name, MPM);
         });
 
-    // (2) Run the whole pipeline automatically for `clang -fpass-plugin=...`
-    //     (and `opt` runs that honor extension points). OptimizerLast fires
-    //     at every optimization level, including -O0.
-    // Generic trailing parameters keep this portable across LLVM versions:
-    // the OptimizerLast callback is void(ModulePassManager&, OptimizationLevel)
-    // up to LLVM 20, but gained a third ThinOrFullLTOPhase argument in
-    // LLVM 21. `auto&&...` matches whichever signature std::function expects.
+    // (2) Запускаем весь конвейер автоматически для `clang -fpass-plugin=...`
+    //     (и для запусков `opt`, учитывающих точки расширения). OptimizerLast
+    //     срабатывает на любом уровне оптимизации, включая -O0.
+    // Обобщённые завершающие параметры сохраняют переносимость между версиями
+    // LLVM: callback OptimizerLast имеет тип
+    // void(ModulePassManager&, OptimizationLevel) вплоть до LLVM 20, но в
+    // LLVM 21 получил третий аргумент ThinOrFullLTOPhase. `auto&&...`
+    // соответствует любой сигнатуре, которую ожидает std::function.
     PB.registerOptimizerLastEPCallback(
         [](ModulePassManager &MPM, auto &&...) {
             addObfuscationPipeline(MPM);

@@ -2,22 +2,21 @@
 #define OBFUSCATOR_COMMANDLINE_H
 #include "llvm/Support/CommandLine.h"
 
-// Command-line knobs shared by all passes in this plugin.
+// Параметры командной строки, общие для всех проходов этого плагина.
 //
 
 namespace obfuscator {
 
-    // Probability  of replacing `add`/`sub` with a negate-based rewrite
-    // (a + b -> a - (-b), a - b -> a + (-b)) in the InstructionSubstitution
-    // pass.
+    // Вероятность замены `add`/`sub` на переписывание через отрицание
+    // (a + b -> a - (-b), a - b -> a + (-b)) в проходе InstructionSubstitution.
     extern llvm::cl::opt<int> AddSubProb;
 
-    // Probabilityof replacing `add`/`sub` with a Mixed-Boolean-Arithmetic
-
+    // Вероятность замены `add`/`sub` на смешанную булево-арифметическую (MBA)
+    // форму.
     extern llvm::cl::opt<int> AddMbaProb;
 
-    // Probability of applying bogus control flow to each eligible basic
-    // block in the BogusControlFlow pass.
+    // Вероятность применения фиктивного потока управления к каждому
+    // подходящему базовому блоку в проходе BogusControlFlow.
     extern llvm::cl::opt<int> ObfuscationProbability;
 
 }

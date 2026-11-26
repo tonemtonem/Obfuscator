@@ -7,7 +7,8 @@
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/Support/Alignment.h"
-#include <cstring>
+#include "llvm/Analysis/TargetLibraryInfo.h"
+#include "llvm/Support/Endian.h"
 #include <vector>
 #include <array>
 #include "llvm/IR/IRBuilder.h"
@@ -16,7 +17,6 @@ namespace obfuscator {
 
 struct EncryptionInfo {
     std::array<uint32_t, 4> Key;
-    size_t OrigLength;
     size_t PaddedLength;
 };
 
@@ -26,8 +26,8 @@ static void emitXteaDecrypt(llvm::IRBuilder<> &Builder, llvm::Value *BufPtr,
                              llvm::Instruction *InsertBefore) {
     using namespace llvm;
 
-    // Reconstruct Key[k] = Enc[k] ^ Mask[k], once, before touching any
-    // ciphertext block.
+    // Восстанавливаем Key[k] = Enc[k] ^ Mask[k] один раз, прежде чем трогать
+    // какой-либо блок шифротекста.
     Value *Key[4];
     for (unsigned k = 0; k < 4; ++k) {
         Value *EncPtr = Builder.CreateConstGEP2_64(EncGV->getValueType(), EncGV, 0, k, "key.enc.ptr");
@@ -39,15 +39,15 @@ static void emitXteaDecrypt(llvm::IRBuilder<> &Builder, llvm::Value *BufPtr,
 
     const uint64_t NumBlocks = PaddedLength / 8;
     if (NumBlocks == 0)
-        return; // nothing to decrypt; padToBlockSize always pads to >=1 block
+        return; // расшифровывать нечего; padToBlockSize всегда дополняет до >=1 блока
 
     LLVMContext &Ctx = Builder.getContext();
     Function *F = Builder.GetInsertBlock()->getParent();
 
     BasicBlock *Preheader = Builder.GetInsertBlock();
     BasicBlock *AfterBB = Preheader->splitBasicBlock(InsertBefore, "xtea.dec.end");
-    // splitBasicBlock linked Preheader -> AfterBB with a fresh unconditional
-    // branch; we replace it so Preheader enters the decrypt loop instead.
+    // splitBasicBlock связал Preheader -> AfterBB новым безусловным переходом;
+    // мы его заменяем, чтобы Preheader вместо этого входил в цикл расшифровки.
     Preheader->getTerminator()->eraseFromParent();
 
     BasicBlock *LoopBB = BasicBlock::Create(Ctx, "xtea.dec.loop", F, AfterBB);
@@ -97,6 +97,28 @@ static void emitXteaDecrypt(llvm::IRBuilder<> &Builder, llvm::Value *BufPtr,
     LB.CreateCondBr(Cond, LoopBB, AfterBB);
 }
 
+// Only substitute a temporary buffer when the operation observes the bytes
+// synchronously and cannot retain or compare the original address.
+static bool canUseTemporary(const llvm::Use &U, llvm::FunctionAnalysisManager &FAM) {
+    using namespace llvm;
+    auto *I = dyn_cast<Instruction>(U.getUser());
+    if (!I || I->getFunction()->hasFnAttribute(Attribute::Naked))
+        return false;
+    if (auto *Load = dyn_cast<LoadInst>(I))
+        return Load->isSimple();
+
+    auto *Call = dyn_cast<CallInst>(I);
+    if (!Call || Call->isMustTailCall() ||
+        !Call->isArgOperand(&U) || Call->getArgOperandNo(&U) != 0 ||
+        !Call->getCalledFunction() || !Call->getCalledFunction()->isDeclaration())
+        return false;
+
+    auto &TLI = FAM.getResult<TargetLibraryAnalysis>(*I->getFunction());
+    LibFunc Kind;
+    return TLI.getLibFunc(*Call, Kind) && TLI.has(Kind) &&
+           (Kind == LibFunc_puts || Kind == LibFunc_printf || Kind == LibFunc_strlen);
+}
+
 struct StringConstEncryption : llvm::PassInfoMixin<StringConstEncryption> {
     static llvm::PreservedAnalyses run(llvm::Module &M, llvm::ModuleAnalysisManager &AM) {
         using namespace llvm;
@@ -104,28 +126,27 @@ struct StringConstEncryption : llvm::PassInfoMixin<StringConstEncryption> {
         DenseMap<GlobalVariable*, EncryptionInfo> EncryptedGlobals;
         std::vector<GlobalVariable*> ToErase;
         bool Changed = false;
+        auto &FAM = AM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
+        const auto ByteOrder = M.getDataLayout().isLittleEndian()
+            ? endianness::little : endianness::big;
 
-        // Pass 1: find constant string globals, encrypt their bytes on the
-        // host and swap each one for a non-constant global holding the
-        // ciphertext.
+        // Проход 1: находим константные строковые глобали, шифруем их байты на
+        // стороне хоста и заменяем каждую на неконстантную глобаль, хранящую
+        // шифротекст.
         for (auto &GlobVariable : M.globals()) {
             if (!GlobVariable.hasInitializer() || !GlobVariable.isConstant())
                 continue;
             auto *ConstDataArray = dyn_cast<ConstantDataArray>(GlobVariable.getInitializer());
             if (!ConstDataArray || !ConstDataArray->isString()) continue;
 
-            // Only touch globals with local (internal/private) linkage.
-            if (!GlobVariable.hasLocalLinkage())
+            // Трогаем только глобали с локальной (internal/private) линковкой.
+            if (!GlobVariable.hasLocalLinkage() || GlobVariable.use_empty() ||
+                GlobVariable.getAddressSpace() != 0 || GlobVariable.hasSection() ||
+                M.getDataLayout().getAllocaAddrSpace() != 0)
                 continue;
 
-            bool AllUsersAreInstructions = true;
-            for (User *U : GlobVariable.users()) {
-                if (!isa<Instruction>(U)) {
-                    AllUsersAreInstructions = false;
-                    break;
-                }
-            }
-            if (!AllUsersAreInstructions)
+            if (!llvm::all_of(GlobVariable.uses(),
+                              [&](const Use &U) { return canUseTemporary(U, FAM); }))
                 continue;
 
             Changed = true;
@@ -134,23 +155,26 @@ struct StringConstEncryption : llvm::PassInfoMixin<StringConstEncryption> {
             StringRef OriginalString = ConstDataArray->getAsString();
             std::vector<uint8_t> PaddedData = padToBlockSize(OriginalString);
             for (size_t i = 0; i < PaddedData.size(); i += 8) {
-                uint32_t Block[2];
-                std::memcpy(Block, &PaddedData[i], 8);
+                auto *Bytes = PaddedData.data() + i;
+                uint32_t Block[] = {support::endian::read32(Bytes, ByteOrder),
+                                    support::endian::read32(Bytes + 4, ByteOrder)};
                 xteaEncrypt(Block, Key.data());
-                std::memcpy(&PaddedData[i], Block, 8);
+                support::endian::write32(Bytes, Block[0], ByteOrder);
+                support::endian::write32(Bytes + 4, Block[1], ByteOrder);
             }
 
             Constant *NewInit = ConstantDataArray::get(M.getContext(), PaddedData);
             auto *NewGV = new GlobalVariable(M, NewInit->getType(), /*isConstant=*/false,
                 GlobVariable.getLinkage(), NewInit, GlobVariable.getName() + ".encrypted");
             NewGV->setAlignment(GlobVariable.getAlign());
-            EncryptedGlobals[NewGV] = {Key, OriginalString.size(), PaddedData.size()};
+            EncryptedGlobals[NewGV] = {Key, PaddedData.size()};
             GlobVariable.replaceAllUsesWith(NewGV);
             ToErase.push_back(&GlobVariable);
         }
 
-        // Pass 2: for each encrypted global, publish its (split) key once,
-        // then insert a decryption stub at every use site, ONCE per use.
+        // Проход 2: для каждой зашифрованной глобали один раз публикуем её
+        // (разделённый) ключ, затем вставляем заглушку расшифровки в каждом
+        // месте использования, ОДИН раз на использование.
         for (auto &[NewGV, Info] : EncryptedGlobals) {
             std::array<uint32_t, 4> Mask = generateRandomKey();
             std::array<uint32_t, 4> EncKey;
@@ -168,10 +192,20 @@ struct StringConstEncryption : llvm::PassInfoMixin<StringConstEncryption> {
             SmallVector<User*, 8> Users(NewGV->users());
             for (User *U : Users) {
                 auto *UserInst = dyn_cast<Instruction>(U);
-                if (!UserInst) continue; // ConstantExpr users still unhandled -- not supported by this pass
+                if (!UserInst) continue; // пользователи-ConstantExpr пока не обрабатываются — этот проход их не поддерживает
                 IRBuilder<> Builder(UserInst);
                 ArrayType *BufTy = ArrayType::get(Builder.getInt8Ty(), Info.PaddedLength);
-                AllocaInst *Buf = Builder.CreateAlloca(BufTy, nullptr, "dec.buf");
+                IRBuilder<> Entry(&*UserInst->getFunction()->getEntryBlock().getFirstInsertionPt());
+                AllocaInst *Buf = Entry.CreateAlloca(BufTy, nullptr, "dec.buf");
+                Buf->setAlignment(std::max(Buf->getAlign(), NewGV->getAlign().valueOrOne()));
+                if (auto *Load = dyn_cast<LoadInst>(UserInst))
+                    Buf->setAlignment(std::max(Buf->getAlign(), Load->getAlign()));
+                if (auto *Call = dyn_cast<CallInst>(UserInst)) {
+                    Buf->setAlignment(std::max(Buf->getAlign(), Call->getParamAlign(0).valueOrOne()));
+                    // A tail call may discard this frame before reading its argument.
+                    if (Call->isTailCall())
+                        Call->setTailCallKind(CallInst::TCK_None);
+                }
                 Builder.CreateMemCpy(Buf, Buf->getAlign(), NewGV, NewGV->getAlign(), Info.PaddedLength);
                 Value *BufPtr = Buf;
 

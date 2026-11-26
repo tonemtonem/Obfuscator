@@ -11,8 +11,9 @@
 #include "CommandLine.h"
 
 namespace obfuscator {
-    // Rewrites arithmetic/bitwise instructions into equivalent, less
-    // obvious forms (negate-based rewrites or Mixed-Boolean-Arithmetic).
+    // Переписывает арифметические/битовые инструкции в эквивалентные, но
+    // менее очевидные формы (переписывание через отрицание или смешанную
+    // булево-арифметическую форму, MBA).
     struct InstructionSubstitution : public llvm::PassInfoMixin<InstructionSubstitution> {
         llvm::PreservedAnalyses static run(llvm::Function &F, llvm::FunctionAnalysisManager &) {
             bool changed = false;
@@ -20,10 +21,10 @@ namespace obfuscator {
             std::mt19937 RNG(std::hash<std::string>{}(F.getName().str()));
             std::uniform_int_distribution<int> Dist(1, 100);
 
-            // AddMbaProb is checked first (roll < AddMbaProb), AddSubProb
-            // second (roll <= AddSubProb): the two are nested thresholds on
-            // the same roll, not independent probabilities, so keep
-            // AddMbaProb <= AddSubProb when configuring them.
+            // Сначала проверяется AddMbaProb (roll <= AddMbaProb), затем
+            // AddSubProb (roll <= AddSubProb): это вложенные пороги на одном и
+            // том же броске, а не независимые вероятности, поэтому при
+            // настройке держите AddMbaProb <= AddSubProb.
             const int AddMbaProbVal = AddMbaProb.getValue();
             const int AddSubProbVal = AddSubProb.getValue();
 
@@ -31,18 +32,18 @@ namespace obfuscator {
                 for (auto It = BB.begin(); It != BB.end();) {
                     llvm::Instruction &I = *It++;
                     if (auto *Op = dyn_cast<llvm::BinaryOperator>(&I)) {
-                        // Only scalar integers: the rewrites below build
-                        // constants with ConstantInt::get(Ty, 2), which
-                        // requires an IntegerType and would assert on vector
-                        // (or any non-integer) operands.
+                        // Только скалярные целые: переписывания ниже создают
+                        // константы через ConstantInt::get(Ty, 2), что требует
+                        // IntegerType и вызвало бы assert на векторных (или
+                        // любых нецелочисленных) операндах.
                         if (!Op->getType()->isIntegerTy())
                             continue;
                         switch (Op->getOpcode()) {
                             case llvm::Instruction::Add: {
-                                // a+b -> a-(-b), or a+b -> (a^b) + 2*(a&b)
+                                // a+b -> a-(-b), либо a+b -> (a^b) + 2*(a&b)
                                 int Roll = Dist(RNG);
                                 llvm::IRBuilder<> Builder(Op);
-                                if (Roll < AddMbaProbVal) {
+                                if (Roll <= AddMbaProbVal) {
                                     llvm::Value* LHS = Op->getOperand(0);
                                     llvm::Value* RHS = Op->getOperand(1);
                                     llvm::Value* And = Builder.CreateAnd(LHS, RHS);
@@ -65,9 +66,9 @@ namespace obfuscator {
                                 break;
                             }
                             case llvm::Instruction::Sub: {
-                                // a-b -> a+(-b)
+                                // a-b -> a+(-b)  (либо MBA-форма)
                                 int Roll = Dist(RNG);
-                                if (Roll < AddMbaProbVal) {
+                                if (Roll <= AddMbaProbVal) {
                                     llvm::IRBuilder<> Builder(Op);
                                     llvm::Value* LHS = Op->getOperand(0);
                                     llvm::Value* RHS = Op->getOperand(1);
@@ -93,7 +94,7 @@ namespace obfuscator {
                                 break;
                             }
                             case llvm::Instruction::Mul: {
-                                // for small (<5) constants, turn multiplication into addition
+                                // для малых (<5) констант превращаем умножение в сложение
                                 llvm::Value* LHS = Op->getOperand(0);
                                 llvm::Value* RHS = Op->getOperand(1);
                                 if (isa<llvm::ConstantInt>(LHS) && !isa<llvm::ConstantInt>(RHS)) std::swap(LHS, RHS);
@@ -118,9 +119,9 @@ namespace obfuscator {
                             }
                             case llvm::Instruction::Xor: {
                                 // a^b -> (a|b) - (a&b)
-                                // Gated on the same threshold as add/sub so
-                                // obfuscation density is consistent across
-                                // opcodes rather than rewriting every xor.
+                                // Ограничено тем же порогом, что и add/sub,
+                                // чтобы плотность обфускации была одинаковой по
+                                // всем опкодам, а не переписывался каждый xor.
                                 if (Dist(RNG) > AddSubProbVal) break;
                                 llvm::IRBuilder<> Builder(Op);
                                 llvm::Value* LHS = Op->getOperand(0);

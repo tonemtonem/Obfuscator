@@ -14,60 +14,24 @@
 
 namespace obfuscator {
 
-// true if block can safely be "doubled"
+// true, если блок можно безопасно "удвоить"
 static bool isEligible(llvm::BasicBlock &BB) {
     if (BB.hasAddressTaken())
         return false;
-    if (BB.isLandingPad())
+    if (BB.isEHPad())
         return false;
 
     llvm::Instruction *Term = BB.getTerminator();
-    if (!Term)
+    // Clone only ordinary terminators without an SSA result.
+    if (!llvm::isa_and_nonnull<llvm::BranchInst, llvm::SwitchInst, llvm::ReturnInst>(Term))
         return false;
-
-    // CallBrInst has multiple successors tied to inline-asm operands;
-    // splitting/cloning it safely is out of scope, so skip it.
-    if (isa<llvm::CallBrInst>(Term))
+    if (BB.getTerminatingMustTailCall() || BB.getTerminatingDeoptimizeCall())
         return false;
-
-    // musttail-call-then-ret sequences must not be touched: splitting the
-    // return into a separate block (and cloning it) would break the
-    // musttail contract.
-    if (isa<llvm::ReturnInst>(Term) && BB.size() >= 2) {
-        auto It = std::prev(BB.end(), 2);
-        if (auto *CI = dyn_cast<llvm::CallInst>(&*It))
-            if (CI->isMustTailCall())
-                return false;
-    }
-
     return true;
 }
 
-// Returns (and lazily creates) this module's opaque-predicate seed global.
-// The module is queried directly rather than through any static cache: a
-// cache keyed on Module* is unsafe because a module can be freed and a new
-// one allocated at the same address, which would hand back a dangling
-// GlobalVariable*. getNamedGlobal is self-correcting per module and finds
-// internal-linkage globals too (unlike getGlobalVariable(Name), whose
-// default AllowInternal=false would miss our internal seed and create a
-// renamed duplicate on every call).
-static llvm::GlobalVariable *getOrCreateSeedGlobal(llvm::Module &M) {
-    if (auto *GV = M.getNamedGlobal("__bcf_seed"))
-        return GV;
-
-    auto *Ty = llvm::Type::getInt32Ty(M.getContext());
-    auto *Opaque = new llvm::GlobalVariable(
-        M, Ty, /*isConstant=*/false, llvm::GlobalValue::InternalLinkage,
-        llvm::ConstantInt::get(Ty, 0x9E3779B9), "__bcf_seed");
-    Opaque->setAlignment(llvm::Align(4));
-    return Opaque;
-}
-
-// Makes a predicate that is opaque to the optimizer, but always evaluates
-// to true: (X * (X + 1)) % 2 == 0, where X is a global variable that is
-// incremented on each call.
-static llvm::Value *buildOpaquePredicate(llvm::IRBuilder<> &B, llvm::Module &M) {
-    llvm::GlobalVariable *Opaque = getOrCreateSeedGlobal(M);
+// Each invocation has its own seed in its stack frame.
+static llvm::Value *buildOpaquePredicate(llvm::IRBuilder<> &B, llvm::AllocaInst *Opaque) {
     auto *I32 = B.getInt32Ty();
 
     llvm::Value *X = B.CreateLoad(I32, Opaque, /*isVolatile=*/true, "x");
@@ -75,34 +39,30 @@ static llvm::Value *buildOpaquePredicate(llvm::IRBuilder<> &B, llvm::Module &M) 
     llvm::Value *Prod = B.CreateMul(X, XPlus1);
     llvm::Value *Bit = B.CreateAnd(Prod, B.getInt32(1));
 
-    // Persist the incremented value so the global actually evolves across
-    // calls, rather than staying a constant the optimizer (or a reverse
-    // engineer) can trivially fold away.
     B.CreateStore(XPlus1, Opaque, /*isVolatile=*/true);
 
     return B.CreateICmpEQ(Bit, B.getInt32(0), "opaque.cond");
 }
 
-static void applyBogusControlFlow(llvm::BasicBlock &BB, std::mt19937 &RNG) {
+static void applyBogusControlFlow(llvm::BasicBlock &BB, std::mt19937 &RNG, llvm::AllocaInst *Seed) {
     llvm::Function &F = *BB.getParent();
-    llvm::Module &M = *F.getParent();
 
-    // 1. Split the terminator into its own block: BB gets an unconditional
-    //    br to Tail, and Tail contains only the original terminator.
+    // 1. Выносим терминатор в отдельный блок: BB получает безусловный br на
+    //    Tail, а Tail содержит только исходный терминатор.
     llvm::Instruction *Term = BB.getTerminator();
     llvm::BasicBlock *Tail = BB.splitBasicBlock(Term, BB.getName() + ".bcf.tail");
 
-    // 2. Clone Tail -- this gives an alternate (bogus) branch that never
-    //    actually executes, but looks valid.
-    //    Tail consists only of the terminator, using values defined higher
-    //    up the dominator tree (in BB or earlier), so
-    //    remapInstructionsInBlocks is sufficient; no PHIs are needed here.
+    // 2. Клонируем Tail — это даёт альтернативную (фиктивную) ветвь, которая
+    //    на самом деле никогда не исполняется, но выглядит корректной.
+    //    Tail состоит только из терминатора, использующего значения,
+    //    определённые выше по дереву доминаторов (в BB или раньше), поэтому
+    //    remapInstructionsInBlocks достаточно; PHI-узлы здесь не нужны.
     llvm::ValueToValueMapTy VMap;
     llvm::BasicBlock *AltTail = llvm::CloneBasicBlock(Tail, VMap, ".bcf.alt", &F);
     llvm::remapInstructionsInBlocks({AltTail}, VMap);
 
-    // 3. PHI nodes in Tail's successors must get an additional incoming
-    //    path from AltTail with the same value as from Tail.
+    // 3. PHI-узлы в преемниках Tail должны получить дополнительный входящий
+    //    путь из AltTail с тем же значением, что и из Tail.
     for (llvm::BasicBlock *Succ : successors(Tail)) {
         for (llvm::PHINode &PN : Succ->phis()) {
             llvm::Value *IncomingFromTail = PN.getIncomingValueForBlock(Tail);
@@ -110,14 +70,14 @@ static void applyBogusControlFlow(llvm::BasicBlock &BB, std::mt19937 &RNG) {
         }
     }
 
-    // 4. Replace the unconditional BB -> Tail branch with a conditional
-    //    branch on the opaque predicate: BB -> Tail | AltTail.
+    // 4. Заменяем безусловный переход BB -> Tail на условный переход по
+    //    непрозрачному предикату: BB -> Tail | AltTail.
     llvm::Instruction *OldBr = BB.getTerminator();
     llvm::IRBuilder<> B(OldBr);
-    llvm::Value *Cond = buildOpaquePredicate(B, M);
+    llvm::Value *Cond = buildOpaquePredicate(B, Seed);
 
-    // Shuffle which branch is declared "true", so as not to give an
-    // analyzer a constant pattern to key on.
+    // Случайно выбираем, какая ветвь объявляется "истинной", чтобы не давать
+    // анализатору постоянный шаблон, за который можно зацепиться.
     bool Swap = (RNG() & 1) != 0;
     llvm::BasicBlock *TrueDst = Swap ? AltTail : Tail;
     llvm::BasicBlock *FalseDst = Swap ? Tail : AltTail;
@@ -129,30 +89,35 @@ static void applyBogusControlFlow(llvm::BasicBlock &BB, std::mt19937 &RNG) {
 
 struct BogusControlFlowPass : llvm::PassInfoMixin<BogusControlFlowPass> {
     llvm::PreservedAnalyses run(llvm::Function &F, llvm::FunctionAnalysisManager &) {
-        if (F.isDeclaration())
+        if (F.isDeclaration() || F.hasFnAttribute(llvm::Attribute::Naked))
             return llvm::PreservedAnalyses::all();
 
         std::mt19937 RNG(std::hash<std::string>{}(F.getName().str()));
         std::uniform_int_distribution<int> Dist(1, 100);
         const int ProbVal = ObfuscationProbability.getValue();
 
-        // Collect the block list up front -- new blocks added along the way
-        // should not themselves be processed.
+        // Собираем список блоков заранее — новые блоки, добавленные по ходу
+        // дела, сами обрабатываться не должны.
         llvm::SmallVector<llvm::BasicBlock *, 32> Targets;
         for (llvm::BasicBlock &BB : F)
             if (isEligible(BB) && Dist(RNG) <= ProbVal)
                 Targets.push_back(&BB);
 
+        if (Targets.empty())
+            return llvm::PreservedAnalyses::all();
+
+        llvm::IRBuilder<> Entry(&*F.getEntryBlock().getFirstInsertionPt());
+        auto *Seed = Entry.CreateAlloca(Entry.getInt32Ty(), nullptr, "bcf.seed");
+        Entry.CreateStore(Entry.getInt32(0x9E3779B9), Seed);
         for (llvm::BasicBlock *BB : Targets)
-            applyBogusControlFlow(*BB, RNG);
+            applyBogusControlFlow(*BB, RNG, Seed);
 
 #ifndef NDEBUG
         if (llvm::verifyFunction(F, &llvm::errs()))
             llvm::report_fatal_error("BogusControlFlow broke the IR of function " + F.getName());
 #endif
 
-        return Targets.empty() ? llvm::PreservedAnalyses::all()
-                                : llvm::PreservedAnalyses::none();
+        return llvm::PreservedAnalyses::none();
     }
 
     static bool isRequired() { return true; }
