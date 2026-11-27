@@ -1,6 +1,7 @@
 #ifndef OBFUSCATOR_INSTRUCTIONSUBSTITUTION_H
 #define OBFUSCATOR_INSTRUCTIONSUBSTITUTION_H
 #include "llvm/IR/Function.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/IR/IRBuilder.h"
@@ -15,6 +16,11 @@ namespace obfuscator {
     // менее очевидные формы (переписывание через отрицание или смешанную
     // булево-арифметическую форму, MBA).
     struct InstructionSubstitution : public llvm::PassInfoMixin<InstructionSubstitution> {
+        // Все копии операнда внутри одной подстановки должны видеть одно значение.
+        static llvm::Value *stableOperand(llvm::IRBuilder<> &B, llvm::Value *V) {
+            return llvm::isGuaranteedNotToBeUndefOrPoison(V) ? V : B.CreateFreeze(V);
+        }
+
         llvm::PreservedAnalyses static run(llvm::Function &F, llvm::FunctionAnalysisManager &) {
             bool changed = false;
 
@@ -44,8 +50,8 @@ namespace obfuscator {
                                 int Roll = Dist(RNG);
                                 llvm::IRBuilder<> Builder(Op);
                                 if (Roll <= AddMbaProbVal) {
-                                    llvm::Value* LHS = Op->getOperand(0);
-                                    llvm::Value* RHS = Op->getOperand(1);
+                                    llvm::Value* LHS = stableOperand(Builder, Op->getOperand(0));
+                                    llvm::Value* RHS = stableOperand(Builder, Op->getOperand(1));
                                     llvm::Value* And = Builder.CreateAnd(LHS, RHS);
                                     llvm::Value* Mul = Builder.CreateMul(And, llvm::ConstantInt::get(And->getType(), 2));
                                     llvm::Value* Xor = Builder.CreateXor(LHS, RHS);
@@ -70,8 +76,8 @@ namespace obfuscator {
                                 int Roll = Dist(RNG);
                                 if (Roll <= AddMbaProbVal) {
                                     llvm::IRBuilder<> Builder(Op);
-                                    llvm::Value* LHS = Op->getOperand(0);
-                                    llvm::Value* RHS = Op->getOperand(1);
+                                    llvm::Value* LHS = stableOperand(Builder, Op->getOperand(0));
+                                    llvm::Value* RHS = stableOperand(Builder, Op->getOperand(1));
                                     llvm::Value* Xor = Builder.CreateXor(LHS, RHS);
                                     llvm::Value* Not = Builder.CreateNot(LHS);
                                     llvm::Value* And = Builder.CreateAnd(Not, RHS);
@@ -111,7 +117,7 @@ namespace obfuscator {
                                     continue;
                                 }
                                 llvm::IRBuilder<> Builder(Op);
-                                llvm::Value* Res = expandMulLinear(Builder, LHS, C);
+                                llvm::Value* Res = expandMulLinear(Builder, stableOperand(Builder, LHS), C);
                                 changed = true;
                                 Op->replaceAllUsesWith(Res);
                                 Op->eraseFromParent();
@@ -124,8 +130,8 @@ namespace obfuscator {
                                 // всем опкодам, а не переписывался каждый xor.
                                 if (Dist(RNG) > AddSubProbVal) break;
                                 llvm::IRBuilder<> Builder(Op);
-                                llvm::Value* LHS = Op->getOperand(0);
-                                llvm::Value* RHS = Op->getOperand(1);
+                                llvm::Value* LHS = stableOperand(Builder, Op->getOperand(0));
+                                llvm::Value* RHS = stableOperand(Builder, Op->getOperand(1));
                                 llvm::Value* Or = Builder.CreateOr(LHS, RHS);
                                 llvm::Value* And = Builder.CreateAnd(LHS, RHS);
                                 llvm::Value* Sub = Builder.CreateSub(Or, And);
@@ -138,8 +144,8 @@ namespace obfuscator {
                                 // a|b -> (a&b) + (a^b)
                                 if (Dist(RNG) > AddSubProbVal) break;
                                 llvm::IRBuilder<> Builder(Op);
-                                llvm::Value* LHS = Op->getOperand(0);
-                                llvm::Value* RHS = Op->getOperand(1);
+                                llvm::Value* LHS = stableOperand(Builder, Op->getOperand(0));
+                                llvm::Value* RHS = stableOperand(Builder, Op->getOperand(1));
                                 llvm::Value* And = Builder.CreateAnd(LHS, RHS);
                                 llvm::Value* Xor = Builder.CreateXor(LHS, RHS);
                                 llvm::Value* Add = Builder.CreateAdd(And, Xor);

@@ -85,7 +85,7 @@ echo "  PASS: big-endian string contents"
 
 # Both add and sub must take the MBA branch on every roll at 100%.
 awk 'BEGIN {
-  print "define i32 @probability(i32 %a, i32 %b) {"
+  print "define i32 @probability(i32 noundef %a, i32 noundef %b) {"
   for (i = 1; i <= 1024; i++)
     printf "  %%op%d = %s i32 %%a, %%b\n", i, (i % 2 ? "add" : "sub")
   print "  ret i32 %op1024\n}"
@@ -96,6 +96,11 @@ count=$(grep -c 'xor i32 %a, %b' "$tmp/mba.ll")
 [ "$count" -eq 1024 ]
 echo "  PASS: MBA probability at 100%"
 
+"$OPT" -load-pass-plugin="$SO" -passes='instr-subst,verify' -S \
+       "$DIR/mul_undef.golden.ll" -o "$tmp/mul.ll"
+"FileCheck${SUF}" "$DIR/mul_undef.golden.ll" < "$tmp/mul.ll"
+echo "  PASS: repeated additions use one frozen operand"
+
 rename_ir() {
   "$OPT" -load-pass-plugin="$SO" -passes="$1,verify" -S "$2" -o "$3"
 }
@@ -105,7 +110,8 @@ rename_ir rename-functions,rename-functions "$fixture" "$tmp/twice.ll"
 diff -u "$tmp/renamed.ll" "$tmp/twice.ll"
 grep -Fq 'define private i32 @_f.1(' "$tmp/renamed.ll"
 grep -Fq 'define internal void @retained(' "$tmp/renamed.ll"
-grep -Fq 'define internal i32 @_f.2(' "$tmp/renamed.ll"
+grep -Fq 'define internal i32 @_f.3(' "$tmp/renamed.ll"
+"llc${SUF}" -mtriple=x86_64-unknown-linux-gnu -filetype=obj "$tmp/renamed.ll" -o "$tmp/renamed.o"
 "$CLANG" "$tmp/renamed.ll" -o "$tmp/renamed"
 "$tmp/renamed"
 echo "  PASS: local names, collision handling, function pointers and aliases"
